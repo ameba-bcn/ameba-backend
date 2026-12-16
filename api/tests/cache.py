@@ -195,7 +195,8 @@ class TestDiscountChangesInvalidateCache(BaseCacheTest):
         # Invalidation runs on commit, like it does in a real admin save
         with self.captureOnCommitCallbacks(execute=True):
             discount = Discount.objects.create(
-                name='members', value=value, need_code=False
+                name='members', value=value, need_code=False,
+                is_single_use=False
             )
             discount.groups.add(self.member_group)
             discount.items.add(self.event)

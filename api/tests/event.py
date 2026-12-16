@@ -399,10 +399,11 @@ class TestEventMemberDiscount(BaseEventTest):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def add_discount(self, value, groups, need_code=False, items=None):
+    def add_discount(self, value, groups, need_code=False, items=None,
+                     is_single_use=False):
         discount = Discount.objects.create(
             name=f'discount {value}', value=value, need_code=need_code,
-            is_single_use=True
+            is_single_use=is_single_use
         )
         discount.groups.add(*Group.objects.filter(name__in=groups))
         discount.items.add(*(items or [self.event]))
@@ -451,16 +452,16 @@ class TestEventMemberDiscount(BaseEventTest):
         self.assertEqual(self.get_anonymous_detail()['member_discount'], 0)
 
     @tag('event')
-    def test_member_discount_ignores_single_use_usages(self):
-        user, token = BaseUserTest._insert_user({
-            'username': 'manolilto',
-            'email': 'man@olito.com',
-            'password': 'ameba12345'
-        })
-        discount = self.add_discount(20, [MEMBER_GROUP])
-        discount.usages.add(user)
-        response = self._get(pk=self.event.id, token=token)
-        self.assertEqual(response.data['member_discount'], 20)
+    def test_single_use_member_discount_is_ignored(self):
+        # e.g. "SOCIO FREE": 100% once per member, maybe already used
+        self.add_discount(100, [MEMBER_GROUP], is_single_use=True)
+        self.assertEqual(self.get_anonymous_detail()['member_discount'], 0)
+
+    @tag('event')
+    def test_single_use_discount_does_not_beat_reusable_one(self):
+        self.add_discount(100, [MEMBER_GROUP], is_single_use=True)
+        self.add_discount(20, [MEMBER_GROUP])
+        self.assertEqual(self.get_anonymous_detail()['member_discount'], 20)
 
     @tag('event')
     def test_member_discount_not_in_event_list(self):
