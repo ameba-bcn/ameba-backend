@@ -12,6 +12,9 @@ from api.signals.subscriber import on_new_user, on_deleted_user
 from api.signals.mailgun import on_deleted_subscription, on_new_subscription
 from api.signals.payments import invoice_payment, subscription_deleted
 from api.signals.items import item_acquired
+from api.signals.discounts import (
+    on_discount_saved_or_deleted, on_discount_relations_changed
+)
 
 
 def populate_models(sender, **kwargs):
