@@ -8,7 +8,8 @@ from api.tests.event import (
 from api.tests.qr_generator import TestGenerateEventTicketQr
 from api.tests.cart import (
     TestGetCart, TestPatchCart, TestPostCarts, TestCartCheckout,
-    TestCartStateFlow, TestRegisterWithCart, TestCartDeliveryMethod
+    TestCartStateFlow, TestRegisterWithCart, TestCartDeliveryMethod,
+    TestMemberDiscountOnlyForMembers
 )
 from api.tests.activate import TestActivation
 from api.tests.recovery import TestRecoveryFlow
