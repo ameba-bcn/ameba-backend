@@ -98,6 +98,25 @@ class Item(models.Model):
             return max(vd)
         return 0
 
+    def get_member_discount_value(self):
+        """ Public (user independent) discount a member gets on this item.
+
+        Max value among the item discounts that apply automatically (no code
+        needed) to the base membership group. Per-user single-use usages are
+        ignored on purpose: this is what the item advertises to non members,
+        and it is safe to store in the shared anonymous response cache.
+        Iterates `.all()` so prefetched `discounts__groups` are reused.
+        :return: Integer, 0 when there is no member discount
+        """
+        from api.groups import MEMBER_GROUP  # api.groups imports api.models
+        values = [
+            discount.value for discount in self.discounts.all()
+            if not discount.need_code and any(
+                group.name == MEMBER_GROUP for group in discount.groups.all()
+            )
+        ]
+        return max(values, default=0)
+
     def get_valid_discounts(self, user, code=None):
         """
         Get valid discounts for given user.

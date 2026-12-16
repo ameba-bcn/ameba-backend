@@ -15,12 +15,15 @@ model_to_cache_patterns = {
     'MusicGenres': ['MusicGenres*'],
     'Member': ['Member*'],
     'LegalDocument': ['LegalDocument*'],
+    # Public item responses expose `member_discount`, computed from discounts
+    'Discount': ['Item*', 'Event*', 'Article*', 'Subscription*'],
 }
 
 # Bump this whenever the meaning of a cached entry changes, so that entries
 # written by previous versions are simply never read again. It is appended
 # (not prefixed) to keep the `Model*` invalidation patterns above working.
-CACHE_KEY_VERSION = 'v2'
+# v3: event detail responses gained the `member_discount` field.
+CACHE_KEY_VERSION = 'v3'
 
 
 def is_authenticated_request(request):
@@ -68,12 +71,15 @@ def cache_response(fcn):
             return Response(**cached_data)
     return wrapper
 
+
+def invalidate_model_name_cache(model_name):
+    """ Delete every cached response that depends on the given model. """
+    for pattern in model_to_cache_patterns.get(model_name, []):
+        cache.delete_pattern(pattern)
+
+
 def invalidate_models_cache(fcn):
     def wrapper(self, *args, **kwargs):
-        model_name =  self.__class__.__name__
-        if model_name in model_to_cache_patterns:
-            key_patterns = model_to_cache_patterns[model_name]
-            for pattern in key_patterns:
-                cache.delete_pattern(pattern)
+        invalidate_model_name_cache(self.__class__.__name__)
         return fcn(self, *args, **kwargs)
     return wrapper

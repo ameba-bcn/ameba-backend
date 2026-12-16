@@ -1,3 +1,7 @@
+from unittest import mock
+
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django.core.files.images import ImageFile
 from rest_framework import status
@@ -8,7 +12,8 @@ from api.tests._helpers import BaseTest, check_structure
 from api.tests.user import BaseUserTest
 from api.models import Article, Image
 from api.models import Event, User, Image, Item, ItemAttributeType, \
-    ItemVariant, ItemAttribute
+    ItemVariant, ItemAttribute, Discount
+from api.groups import MEMBER_GROUP, MEMBER_PRO_GROUP, DEFAULT_GROUP
 import api.tests.helpers.items as item_helpers
 
 
@@ -213,7 +218,8 @@ class TestEvents(BaseEventTest):
             'purchased': bool,
             'images': [str],
             'address': str,
-            'datetime': str
+            'datetime': str,
+            'member_discount': int
         }
         items = self._list(token=None).data
         for item in items:
@@ -374,6 +380,112 @@ class TestEvents(BaseEventTest):
         response = self._list(token=token)
         for event in response.data:
             self.assertFalse(event['saved'])
+
+
+class TestEventMemberDiscount(BaseEventTest):
+    """ `member_discount`: the discount a member would get on an event,
+    shown to everyone (also anonymous users) on the event detail. """
+    LIST_ENDPOINT = '/api/events/'
+    DETAIL_ENDPOINT = '/api/events/{pk}/'
+
+    def setUp(self):
+        super().setUp()
+        self.event = Event.objects.all()[0]
+        # Anonymous responses go to the shared cache: use an isolated
+        # in-memory one so no test reads another test's (or redis') entries.
+        from api.tests.cache import FakeCache  # api.tests.cache imports us
+        self.cache = FakeCache()
+        patcher = mock.patch('api.cache_utils.cache', self.cache)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def add_discount(self, value, groups, need_code=False, items=None):
+        discount = Discount.objects.create(
+            name=f'discount {value}', value=value, need_code=need_code,
+            is_single_use=True
+        )
+        discount.groups.add(*Group.objects.filter(name__in=groups))
+        discount.items.add(*(items or [self.event]))
+        return discount
+
+    def get_anonymous_detail(self):
+        self.client.credentials()
+        response = self._get(pk=self.event.id, token=None)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        return response.data
+
+    @tag('event')
+    def test_anonymous_gets_member_discount(self):
+        self.add_discount(20, [MEMBER_GROUP])
+        data = self.get_anonymous_detail()
+        self.assertEqual(data['member_discount'], 20)
+        # Their own discount is still 0: they are not members
+        self.assertEqual(data['discount'], 0)
+
+    @tag('event')
+    def test_member_discount_is_the_max_member_discount(self):
+        self.add_discount(10, [MEMBER_GROUP])
+        self.add_discount(25, [MEMBER_GROUP, DEFAULT_GROUP])
+        self.assertEqual(self.get_anonymous_detail()['member_discount'], 25)
+
+    @tag('event')
+    def test_discount_that_needs_a_code_is_ignored(self):
+        self.add_discount(50, [MEMBER_GROUP], need_code=True)
+        self.assertEqual(self.get_anonymous_detail()['member_discount'], 0)
+
+    @tag('event')
+    def test_discount_for_other_groups_is_ignored(self):
+        self.add_discount(40, [MEMBER_PRO_GROUP])
+        self.add_discount(30, [DEFAULT_GROUP])
+        self.add_discount(15, [MEMBER_GROUP])
+        self.assertEqual(self.get_anonymous_detail()['member_discount'], 15)
+
+    @tag('event')
+    def test_discount_of_another_event_is_ignored(self):
+        other_event = Event.objects.exclude(id=self.event.id)[0]
+        self.add_discount(20, [MEMBER_GROUP], items=[other_event])
+        self.assertEqual(self.get_anonymous_detail()['member_discount'], 0)
+
+    @tag('event')
+    def test_member_discount_is_zero_without_discounts(self):
+        self.assertEqual(self.get_anonymous_detail()['member_discount'], 0)
+
+    @tag('event')
+    def test_member_discount_ignores_single_use_usages(self):
+        user, token = BaseUserTest._insert_user({
+            'username': 'manolilto',
+            'email': 'man@olito.com',
+            'password': 'ameba12345'
+        })
+        discount = self.add_discount(20, [MEMBER_GROUP])
+        discount.usages.add(user)
+        response = self._get(pk=self.event.id, token=token)
+        self.assertEqual(response.data['member_discount'], 20)
+
+    @tag('event')
+    def test_member_discount_not_in_event_list(self):
+        self.add_discount(20, [MEMBER_GROUP])
+        self.client.credentials()
+        for event in self._list(token=None).data:
+            self.assertNotIn('member_discount', event)
+
+    @tag('event')
+    def test_detail_queries_do_not_grow_with_discounts(self):
+        # Discount groups are prefetched: no extra query per discount
+        self.add_discount(10, [MEMBER_GROUP])
+        self.client.credentials()
+        with CaptureQueriesContext(connection) as one_discount:
+            self._get(pk=self.event.id, token=None)
+        for value in (20, 30, 40):
+            self.add_discount(value, [MEMBER_GROUP, MEMBER_PRO_GROUP])
+        self.cache.clear()  # compare two uncached requests
+        with CaptureQueriesContext(connection) as many_discounts:
+            data = self._get(pk=self.event.id, token=None).data
+        self.assertEqual(data['member_discount'], 40)
+        self.assertEqual(
+            len(one_discount.captured_queries),
+            len(many_discounts.captured_queries)
+        )
 
 
 class TestEventTicket(BaseEventTest):

@@ -1,11 +1,14 @@
 from fnmatch import fnmatch
 from unittest import mock
 
+from django.contrib import admin
 from django.contrib.auth.models import Group
 from django.test import tag
 
+from api.admin.event import EventAdmin
 from api.models import Discount, Event
 from api.tests.event import BaseEventTest
+from api.groups import MEMBER_GROUP
 from api.tests.user import BaseUserTest
 
 
@@ -172,3 +175,79 @@ class TestResponseCacheIsolation(BaseCacheTest):
         second = self.anonymous_request()
         self.assertEqual(self.cache.hits, hits_before + 1)
         self.assertEqual(first.data, second.data)
+
+
+class TestDiscountChangesInvalidateCache(BaseCacheTest):
+    """ Anonymous event detail exposes `member_discount`: editing discounts
+    must drop the cached anonymous responses, otherwise the old value would
+    be served forever (cached entries have no expiry). """
+
+    def setUp(self):
+        super().setUp()
+        self.event = Event.objects.all()[0]
+        self.member_group = Group.objects.get(name=MEMBER_GROUP)
+
+    def anonymous_detail(self):
+        self.client.credentials()
+        return self._get(pk=self.event.id, token=None).data
+
+    def create_member_discount(self, value=20):
+        # Invalidation runs on commit, like it does in a real admin save
+        with self.captureOnCommitCallbacks(execute=True):
+            discount = Discount.objects.create(
+                name='members', value=value, need_code=False
+            )
+            discount.groups.add(self.member_group)
+            discount.items.add(self.event)
+        return discount
+
+    @tag('cache')
+    def test_new_member_discount_invalidates_cached_detail(self):
+        self.assertEqual(self.anonymous_detail()['member_discount'], 0)
+        self.create_member_discount(20)
+        self.assertEqual(self.anonymous_detail()['member_discount'], 20)
+
+    @tag('cache')
+    def test_discount_value_change_invalidates_cached_detail(self):
+        discount = self.create_member_discount(20)
+        self.assertEqual(self.anonymous_detail()['member_discount'], 20)
+        with self.captureOnCommitCallbacks(execute=True):
+            discount.value = 35
+            discount.save()
+        self.assertEqual(self.anonymous_detail()['member_discount'], 35)
+
+    @tag('cache')
+    def test_discount_group_removal_invalidates_cached_detail(self):
+        discount = self.create_member_discount(20)
+        self.assertEqual(self.anonymous_detail()['member_discount'], 20)
+        with self.captureOnCommitCallbacks(execute=True):
+            discount.groups.remove(self.member_group)
+        self.assertEqual(self.anonymous_detail()['member_discount'], 0)
+
+    @tag('cache')
+    def test_event_admin_discount_inline_invalidates_cached_detail(self):
+        # The Event admin discounts inline deletes/creates M2M rows directly,
+        # which sends no signals: the admin's save_related must invalidate.
+        discount = self.create_member_discount(20)
+        self.assertEqual(self.anonymous_detail()['member_discount'], 20)
+
+        def inline_removes_discount(*args, **kwargs):
+            Discount.items.through.objects.filter(
+                discount=discount, item=self.event
+            ).delete()
+
+        event_admin = EventAdmin(Event, admin.site)
+        with mock.patch.object(
+            admin.ModelAdmin, 'save_related', inline_removes_discount
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                event_admin.save_related(None, None, [], True)
+        self.assertEqual(self.anonymous_detail()['member_discount'], 0)
+
+    @tag('cache')
+    def test_discount_deletion_invalidates_cached_detail(self):
+        discount = self.create_member_discount(20)
+        self.assertEqual(self.anonymous_detail()['member_discount'], 20)
+        with self.captureOnCommitCallbacks(execute=True):
+            discount.delete()
+        self.assertEqual(self.anonymous_detail()['member_discount'], 0)
