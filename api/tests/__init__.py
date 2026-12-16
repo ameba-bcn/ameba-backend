@@ -2,7 +2,9 @@ from api.tests.interview import TestInterview
 from api.tests.current_user import CurrentUserTest
 from api.tests.token import TestSessions
 from api.tests.user import UserTest
-from api.tests.event import TestEvents, TestSavedUserEvents
+from api.tests.event import (
+    TestEvents, TestSavedUserEvents, TestEventMemberDiscount
+)
 from api.tests.qr_generator import TestGenerateEventTicketQr
 from api.tests.cart import (
     TestGetCart, TestPatchCart, TestPostCarts, TestCartCheckout,
@@ -28,7 +30,9 @@ from api.tests.payments import (
 )
 from api.tests.flows.events import TestSavedUserEvents
 from api.tests.webhooks import TestStripeWebhooks
-from api.tests.cache import TestResponseCacheIsolation
+from api.tests.cache import (
+    TestResponseCacheIsolation, TestDiscountChangesInvalidateCache
+)
 from api.tests.member_monthly_report import (
     MemberMonthlyReportAdminAccessTests,
     MemberMonthlyReportAdminSidebarLinkTests,
