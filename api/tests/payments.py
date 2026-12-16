@@ -569,3 +569,188 @@ class WebhookRequestValidationTest(BaseCartTest):
         payment.refresh_from_db()
         self.assertTrue(payment.processed)
         self.assertFalse(Cart.objects.filter(id=cart.id).exists())
+
+
+@mock.patch('api.email_factories.PaymentSuccessfulEmail.send_to')
+class TestDiscountUsageOnPayment(BaseCartTest):
+    """ Single-use discounts are used up when the payment succeeds (not at
+    checkout), once, for the discounts applied to the paid cart. """
+    WEBHOOK_ENDPOINT = '/api/stripe/'
+
+    def setUp(self):
+        from django.utils import timezone
+        from api.models import Event, ItemVariant, Discount
+        stripe_mock.calls.clear()
+        for store in (stripe_mock.Invoice, stripe_mock.InvoiceItem,
+                      stripe_mock.Subscription, stripe_mock.PaymentIntent,
+                      stripe_mock.Coupon):
+            store.objects.clear()
+        self.member_group = Group.objects.get(name='ameba_member')
+        self.user = self.get_user(1)
+        self.user.groups.add(self.member_group)
+        self.token = self.get_token(self.user).access_token
+        self.variants = []
+        for num in range(3):
+            event = Event.objects.create(
+                name=f'Lab {num}', description='Lab activity', is_active=True,
+                datetime=timezone.now() + timezone.timedelta(days=10),
+                address='Carrer del Chanquete 3, Barcelona'
+            )
+            self.variants.append(ItemVariant.objects.create(
+                item=event, price='20.00', stock=-1
+            ))
+        self.Discount = Discount
+
+    def add_discount(self, value, is_single_use=True, need_code=False):
+        discount = self.Discount.objects.create(
+            name=f'Socis {value}', value=value, need_code=need_code,
+            is_single_use=is_single_use
+        )
+        discount.groups.add(self.member_group)
+        discount.items.add(*[v.item for v in self.variants])
+        return discount
+
+    def fill_cart(self, *variants):
+        cart, _ = Cart.objects.get_or_create(user=self.user)
+        cart.item_variants.set(variants)
+        return cart
+
+    def checkout_and_payment(self):
+        stripe_mock.calls.clear()
+        response = self.checkout(token=self.token)
+        self.assertEqual(response.status_code, status.HTTP_200_OK,
+                         response.data)
+        response = self.payment(token=self.token)
+        self.assertEqual(response.status_code, status.HTTP_200_OK,
+                         response.data)
+        return Payment.objects.filter(user=self.user)\
+            .order_by('-timestamp').first()
+
+    def charged_cents(self, payment):
+        """ Invoice lines minus the cart discount coupon (0 if free). """
+        if payment.invoice_id is None:
+            return 0
+        coupons_off = sum(kwargs['amount_off'] for name, kwargs
+                          in stripe_mock.calls if name == 'Coupon.create')
+        invoice = stripe_mock.Invoice.retrieve(payment.invoice_id)
+        return invoice.amount_due - coupons_off
+
+    def pay_webhook(self, payment):
+        invoice = stripe_mock.Invoice.retrieve(payment.invoice_id)
+        response = stripe_mock.mock_stripe_succeeded_payment(
+            self.client, self.WEBHOOK_ENDPOINT, invoice
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def usages(self, discount):
+        return discount.usages.filter(id=self.user.id).count()
+
+    def test_free_single_use_purchase_uses_it_up(self, send_to):
+        socio_free = self.add_discount(100)
+        self.fill_cart(self.variants[0])
+        payment = self.checkout_and_payment()
+        # Free cart: fulfilled straight away
+        self.assertTrue(payment.processed)
+        self.assertEqual(self.charged_cents(payment), 0)
+        self.assertEqual(self.usages(socio_free), 1)
+
+        # Next activity: full price
+        self.fill_cart(self.variants[1])
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.charged_cents(payment), 2000)
+
+    def test_usage_recorded_only_when_payment_succeeds(self, send_to):
+        half = self.add_discount(50)
+        self.fill_cart(self.variants[0])
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.charged_cents(payment), 1000)
+        # Checkout and an open invoice don't use the discount
+        self.assertEqual(self.usages(half), 0)
+
+        # A failed attempt doesn't either
+        invoice = stripe_mock.Invoice.retrieve(payment.invoice_id)
+        stripe_mock.mock_stripe_failed_payment(
+            self.client, self.WEBHOOK_ENDPOINT, invoice
+        )
+        self.assertEqual(self.usages(half), 0)
+
+        self.pay_webhook(payment)
+        self.assertEqual(self.usages(half), 1)
+
+    def test_abandoned_checkout_does_not_use_discount(self, send_to):
+        half = self.add_discount(50)
+        self.fill_cart(self.variants[0])
+        self.checkout_and_payment()
+        # Customer changes their mind: the old invoice is discarded
+        self.fill_cart(self.variants[1], self.variants[2])
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.usages(half), 0)
+        # ... and the discount still applies to the new cart (one item)
+        self.assertEqual(self.charged_cents(payment), 3000)
+
+    def test_success_handled_twice_records_usage_once(self, send_to):
+        half = self.add_discount(50)
+        self.fill_cart(self.variants[0])
+        payment = self.checkout_and_payment()
+        for _ in range(3):
+            self.pay_webhook(payment)
+        # Also the payment endpoint / cart read path
+        api_stripe.fulfil_invoice_payment(
+            stripe_mock.Invoice.retrieve(payment.invoice_id)
+        )
+        self.assertEqual(self.usages(half), 1)
+
+    def test_used_single_use_does_not_apply_to_later_carts(self, send_to):
+        half = self.add_discount(50)
+        self.fill_cart(self.variants[0])
+        self.pay_webhook(self.checkout_and_payment())
+        self.assertEqual(half.remaining_usages(self.user), 0)
+
+        self.fill_cart(self.variants[1])
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.charged_cents(payment), 2000)
+
+    def test_reusable_discount_keeps_applying(self, send_to):
+        reusable = self.add_discount(20, is_single_use=False)
+        self.fill_cart(self.variants[0])
+        self.pay_webhook(self.checkout_and_payment())
+
+        self.fill_cart(self.variants[1])
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.charged_cents(payment), 1600)
+        self.pay_webhook(payment)
+        self.assertEqual(reusable.remaining_usages(self.user), 9999)
+
+    def test_single_use_applies_to_one_item_per_cart(self, send_to):
+        socio_free = self.add_discount(100)
+        self.fill_cart(self.variants[0], self.variants[1])
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.charged_cents(payment), 2000)
+        self.pay_webhook(payment)
+        self.assertEqual(self.usages(socio_free), 1)
+
+    def test_single_use_code_discount_is_used_up(self, send_to):
+        from api.models import DiscountCode
+        coded = self.add_discount(50, need_code=True)
+        code = DiscountCode.objects.create(discount=coded)
+        cart = self.fill_cart(self.variants[0])
+        cart.discount_code = code
+        cart.save()
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.charged_cents(payment), 1000)
+        self.pay_webhook(payment)
+        self.assertEqual(self.usages(coded), 1)
+
+        cart = self.fill_cart(self.variants[1])
+        cart.discount_code = code
+        cart.save()
+        payment = self.checkout_and_payment()
+        self.assertEqual(self.charged_cents(payment), 2000)
+
+    def test_only_applied_discounts_are_recorded(self, send_to):
+        applied = self.add_discount(50)
+        not_applied = self.add_discount(30)  # lower: loses to the 50%
+        self.fill_cart(self.variants[0])
+        self.pay_webhook(self.checkout_and_payment())
+        self.assertEqual(self.usages(applied), 1)
+        self.assertEqual(self.usages(not_applied), 0)
