@@ -864,3 +864,168 @@ class TestCartDeliveryMethod(BaseCartTest):
         cart.shipping_city = 'Barcelona'
         cart.save()
         cart.is_checkout_able()
+
+
+class TestMemberDiscountOnlyForMembers(BaseCartTest):
+    """ A discount for the member group must only ever reach the amount
+    charged in Stripe for users who are members right now: not guests, not
+    logged in non members (also with a code), not expired members. """
+    PRICE_CENTS = 2000
+
+    def setUp(self):
+        import api.mocks.stripe as stripe_mock
+        self.stripe_mock = stripe_mock
+        stripe_mock.calls.clear()
+        for store in (stripe_mock.Invoice, stripe_mock.InvoiceItem,
+                      stripe_mock.Subscription, stripe_mock.PaymentIntent,
+                      stripe_mock.Coupon):
+            store.objects.clear()
+        from django.utils import timezone
+        from api.models import Discount
+        self.member_group = Group.objects.get(name='ameba_member')
+        self.event = Event.objects.create(
+            name='Lab', description='Lab activity', is_active=True,
+            datetime=timezone.now() + timezone.timedelta(days=10),
+            address='Carrer del Chanquete 3, Barcelona'
+        )
+        self.variant = ItemVariant.objects.create(
+            item=self.event, price='20.00', stock=-1
+        )
+        self.discount = Discount.objects.create(
+            name='Socis', value=20, need_code=False, is_single_use=False
+        )
+        self.discount.groups.add(self.member_group)
+        self.discount.items.add(self.event)
+
+    def charged_cents(self, token):
+        """ Checkout + payment, then what Stripe would charge: invoice lines
+        minus the discount coupon. """
+        response = self.checkout(token=token)
+        self.assertEqual(response.status_code, status.HTTP_200_OK,
+                         response.data)
+        response = self.payment(token=token)
+        self.assertEqual(response.status_code, status.HTTP_200_OK,
+                         response.data)
+        invoices = list(self.stripe_mock.Invoice.objects.values())
+        self.assertEqual(len(invoices), 1)
+        coupons_off = sum(
+            kwargs['amount_off'] for name, kwargs in self.stripe_mock.calls
+            if name == 'Coupon.create'
+        )
+        return invoices[0].amount_due - coupons_off
+
+    def make_member(self, user):
+        from api.models import Membership
+        subscription = Subscription.objects.create(
+            name='Soci/a', description='Membership', is_active=True,
+            group=self.member_group
+        )
+        if not user.has_member_profile():
+            Member.objects.create(
+                user=user, identity_card='12345678A', first_name='Obvious',
+                last_name='Lee', phone_number='123456789'
+            )
+        user.refresh_from_db()
+        membership = Membership.objects.create(
+            member=user.member, subscription=subscription
+        )
+        self.assertTrue(user.groups.filter(name='ameba_member').exists())
+        return membership
+
+    def test_guest_cart_has_no_member_discount(self):
+        response = self._create(props={'item_variant_ids': [self.variant.id]})
+        cart = Cart.objects.get(pk=response.data['id'])
+        self.assertEqual(cart.amount, self.PRICE_CENTS)
+        self.assertEqual(response.data['item_variants'][0]['discount_value'],
+                         '')
+
+    def test_guest_cart_attached_at_login_to_non_member_pays_full(self):
+        response = self._create(props={'item_variant_ids': [self.variant.id]})
+        cart_id = response.data['id']
+        user = self.get_user(1)
+        token = self.get_token(user).access_token
+        # Opening the guest cart while logged in attaches it to the user
+        self._get(pk=cart_id, token=token)
+        self.assertTrue(Cart.objects.filter(pk=cart_id, user=user).exists())
+        self.assertEqual(self.charged_cents(token), self.PRICE_CENTS)
+        self.assertFalse(any(
+            name == 'Coupon.create' for name, _ in self.stripe_mock.calls
+        ))
+
+    def test_member_profile_without_membership_pays_full(self):
+        # A member profile alone (no paid membership) is not membership
+        user = self.get_user(1, member_profile=True)
+        token = self.get_token(user).access_token
+        self.get_cart(user=user).item_variants.add(self.variant)
+        self.assertEqual(self.charged_cents(token), self.PRICE_CENTS)
+
+    def test_non_member_with_code_of_member_discount_pays_full(self):
+        from api.models import Discount, DiscountCode
+        code_discount = Discount.objects.create(
+            name='Socis code', value=50, need_code=True, is_single_use=False
+        )
+        code_discount.groups.add(self.member_group)
+        code_discount.items.add(self.event)
+        code = DiscountCode.objects.create(discount=code_discount)
+        user = self.get_user(1)
+        token = self.get_token(user).access_token
+        self.get_cart(user=user).item_variants.add(self.variant)
+        response = self._partial_update(
+            pk='current', token=token, props={'discount_code': code.code}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.charged_cents(token), self.PRICE_CENTS)
+
+    def test_member_gets_member_discount(self):
+        user = self.get_user(1)
+        token = self.get_token(user).access_token
+        self.make_member(user)
+        self.get_cart(user=user).item_variants.add(self.variant)
+        self.assertEqual(self.charged_cents(token), 1600)
+
+    def test_expired_member_pays_full(self):
+        from django.utils import timezone
+        from api.models import Membership
+        from api.tasks.memberships import expire_if_didnt_renew
+        user = self.get_user(1)
+        token = self.get_token(user).access_token
+        membership = self.make_member(user)
+        past = timezone.now() - timezone.timedelta(days=400)
+        Membership.objects.filter(pk=membership.pk).update(
+            starts=past, expires=past + timezone.timedelta(days=365)
+        )
+        expire_if_didnt_renew.now(membership.id)
+        self.assertFalse(user.groups.filter(name='ameba_member').exists())
+        self.get_cart(user=user).item_variants.add(self.variant)
+        self.assertEqual(self.charged_cents(token), self.PRICE_CENTS)
+
+    def test_membership_expiring_between_checkout_and_payment(self):
+        from django.utils import timezone
+        from api.models import Membership
+        from api.tasks.memberships import expire_if_didnt_renew
+        user = self.get_user(1)
+        token = self.get_token(user).access_token
+        membership = self.make_member(user)
+        self.get_cart(user=user).item_variants.add(self.variant)
+        self.assertEqual(self.checkout(token=token).status_code,
+                         status.HTTP_200_OK)
+        # Membership ends after checkout (discounted total shown) ...
+        past = timezone.now() - timezone.timedelta(days=400)
+        Membership.objects.filter(pk=membership.pk).update(
+            starts=past, expires=past + timezone.timedelta(days=365)
+        )
+        expire_if_didnt_renew.now(membership.id)
+        # ... so the payment is refused until a new checkout, which
+        # recomputes the total without the member discount
+        self.assertEqual(self.payment(token=token).status_code,
+                         status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.charged_cents(token), self.PRICE_CENTS)
+
+    def test_web_user_only_pays_full(self):
+        user = self.get_user(1)
+        token = self.get_token(user).access_token
+        self.assertEqual(
+            list(user.groups.values_list('name', flat=True)), ['web_user']
+        )
+        self.get_cart(user=user).item_variants.add(self.variant)
+        self.assertEqual(self.charged_cents(token), self.PRICE_CENTS)

@@ -14,11 +14,17 @@ class EventListSerializer(ItemListSerializer):
 
 class EventDetailSerializer(ItemDetailSerializer):
     type = serializers.SlugRelatedField(slug_field='name', read_only=True)
+    # Discount a member would get (same for every viewer, unlike `discount`,
+    # which is the discount of the requesting user)
+    member_discount = serializers.IntegerField(
+        source='get_member_discount_value', read_only=True
+    )
 
     class Meta:
         model = Event
         fields = ['header'] + ItemDetailSerializer.Meta.fields + [
-            'datetime', 'address', 'maps_url', 'type', 'cancelled'
+            'datetime', 'address', 'maps_url', 'type', 'cancelled',
+            'member_discount'
         ]
 
 

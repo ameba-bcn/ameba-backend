@@ -7,6 +7,7 @@ from modeltranslation.admin import TranslationAdmin
 from api.models import (
     Discount, Item, ItemVariant, ItemAttribute, ItemAttributeType
 )
+from api.signals.discounts import invalidate_discount_dependent_cache_on_commit
 
 
 class ItemVariantInline(admin.TabularInline):
@@ -53,6 +54,12 @@ class BaseItemAdmin(TranslationAdmin):
     inlines = [ImageChoiceInLine, ItemVariantInline, DiscountChoiceInLine]
     readonly_fields = ['created', 'updated', 'price_range', 'stock', 'price']
     list_display = ['name', 'price_range', 'order', 'preview', 'stock']
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        # The discounts inline saves M2M rows, which send no signals: drop the
+        # cached public responses (`member_discount`) once it is committed.
+        invalidate_discount_dependent_cache_on_commit()
 
     def preview(self, obj):
         img_tag = '<img src="{}" width="75" height="75" style="margin:10px" />'

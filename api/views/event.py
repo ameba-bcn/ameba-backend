@@ -15,7 +15,7 @@ class EventViewSet(BaseReadOnlyViewSet):
     detail_serializer = EventDetailSerializer
     model = Event
     queryset = Event.objects.filter(is_active=True).order_by('-datetime')\
-        .prefetch_related('variants', 'discounts', 'images', 'type')
+        .prefetch_related('variants', 'discounts__groups', 'images', 'type')
 
 
 class UserSavedEventsViewSet(CreateModelMixin, DestroyModelMixin,
