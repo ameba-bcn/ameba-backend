@@ -24,12 +24,20 @@ class ItemListSerializer(serializers.ModelSerializer):
                                           read_only=True,
                                           slug_field='url')
     discount = serializers.SerializerMethodField()
+    discount_members_only = serializers.SerializerMethodField()
     saved = serializers.SerializerMethodField()
     purchased = serializers.SerializerMethodField()
 
     def get_discount(self, article):
         user = self.context.get('request').user
         return article.get_max_discount_value(user)
+
+    def get_discount_members_only(self, article):
+        """ Whether the discount in `discount` is a members' price (False when
+        it is open to every user, e.g. a shop campaign, or there is none). """
+        user = self.context.get('request').user
+        discount = article.get_max_discount(user)
+        return discount.is_members_only if discount else False
 
     def get_saved(self, event):
         user = self.context.get('request').user
@@ -44,7 +52,7 @@ class ItemListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Item
-        fields = ['id', 'name', 'images', 'price_range', 'price', 'stock', 'discount', 'saved', 'purchased', 'has_stock']
+        fields = ['id', 'name', 'images', 'price_range', 'price', 'stock', 'discount', 'discount_members_only', 'saved', 'purchased', 'has_stock']
 
 
 class ItemDetailSerializer(ItemListSerializer):
