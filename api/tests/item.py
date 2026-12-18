@@ -104,6 +104,7 @@ class TestItem(BaseTest):
             'name': str,
             'description': str,
             'discount': int,
+            'discount_members_only': bool,
             'price_range': str,
             'variants': [{
                 'attributes': dict,
@@ -186,6 +187,52 @@ class TestItem(BaseTest):
         response = self._get(pk=article.pk, token=token)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data['discount'], 20)
+
+    def _discounted_article_for_member(self, username, group_names):
+        user, token = BaseUserTest._insert_user({
+            'username': username,
+            'email': f'{username}@olito.com',
+            'password': 'ameba12345'
+        })
+        user.groups.add(
+            Group.objects.get(name='web_user'),
+            Group.objects.get(name='ameba_member')
+        )
+        article = Article.objects.create(
+            name='Article', description='Description', is_active=True
+        )
+        if group_names:
+            discount = Discount.objects.create(
+                name='discount', value=15, need_code=False,
+                is_single_use=False
+            )
+            discount.groups.add(
+                *Group.objects.filter(name__in=group_names)
+            )
+            article.discounts.add(discount)
+        return article, token
+
+    def test_members_discount_is_flagged_members_only(self):
+        article, token = self._discounted_article_for_member(
+            'membonly', ['ameba_member']
+        )
+        response = self._get(pk=article.pk, token=token)
+        self.assertEqual(response.data['discount'], 15)
+        self.assertTrue(response.data['discount_members_only'])
+
+    def test_discount_for_all_users_is_not_members_only(self):
+        article, token = self._discounted_article_for_member(
+            'allusers', ['web_user', 'ameba_member']
+        )
+        response = self._get(pk=article.pk, token=token)
+        self.assertEqual(response.data['discount'], 15)
+        self.assertFalse(response.data['discount_members_only'])
+
+    def test_no_discount_is_not_members_only(self):
+        article, token = self._discounted_article_for_member('nodisc', [])
+        response = self._get(pk=article.pk, token=token)
+        self.assertEqual(response.data['discount'], 0)
+        self.assertFalse(response.data['discount_members_only'])
 
     def test_no_discount_applied_if_not_authenticated(self):
         user_data = {

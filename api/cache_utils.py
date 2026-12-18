@@ -23,7 +23,8 @@ model_to_cache_patterns = {
 # written by previous versions are simply never read again. It is appended
 # (not prefixed) to keep the `Model*` invalidation patterns above working.
 # v3: event detail responses gained the `member_discount` field.
-CACHE_KEY_VERSION = 'v3'
+# v4: item responses gained the `discount_members_only` field.
+CACHE_KEY_VERSION = 'v4'
 
 
 def is_authenticated_request(request):

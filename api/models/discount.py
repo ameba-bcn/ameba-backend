@@ -63,6 +63,17 @@ class Discount(models.Model):
     def __str__(self):
         return f'{self.name} ({self.value}%)'
 
+    @property
+    def is_members_only(self):
+        """ True unless the discount reaches every registered user (all of
+        them are in the default 'web_user' group). Lets the shop label a
+        members' price apart from a campaign discount open to everyone. """
+        from api.groups import DEFAULT_GROUP  # api.groups imports api.models
+        # Iterates `.all()` so prefetched `discounts__groups` are reused.
+        return not any(
+            group.name == DEFAULT_GROUP for group in self.groups.all()
+        )
+
     def check_user_applies(self, user, code=None):
         if not self.need_code or self._user_match_code(user, code):
             if self._user_match_groups(user) and self._user_match_usages(user):
