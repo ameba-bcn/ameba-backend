@@ -87,16 +87,24 @@ class Item(models.Model):
     def __str__(self):
         return self.name
 
+    def get_max_discount(self, user, code=None):
+        """ Get the valid discount with the highest value for given user
+        :param user: models.User
+        :return: models.Discount or None
+        """
+        return max(
+            self.get_valid_discounts(user, code),
+            key=lambda x: x.value,
+            default=None
+        )
+
     def get_max_discount_value(self, user, code=None):
         """ Get max discount value among valid discounts for given user
         :param user: models.User
         :return: Integer with max of the applicable discounts for given user
         """
-        vd = list(map(lambda x: x.value, self.get_valid_discounts(user, code)))
-        # Has valid discounts
-        if vd:
-            return max(vd)
-        return 0
+        discount = self.get_max_discount(user, code)
+        return discount.value if discount else 0
 
     def get_member_discount_value(self):
         """ Public (user independent) discount a member gets on this item.
@@ -229,6 +237,9 @@ class ItemVariant(models.Model):
 
     def get_valid_discounts(self, user, code=None):
         return self.item.get_valid_discounts(user, code)
+
+    def get_max_discount(self, user, code=None):
+        return self.item.get_max_discount(user, code)
 
     def get_max_discount_value(self, user, code=None):
         return self.item.get_max_discount_value(user, code)
